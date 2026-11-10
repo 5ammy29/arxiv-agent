@@ -146,13 +146,8 @@ class PaperPreparationService:
             )
         self._cleanup_invalidated_index(replacement.get("old_index_storage_path"))
 
-    def prepare(
-        self,
-        pdf_url: str,
-        arxiv_id: str,
-        paper_id: UUID,
-    ) -> PaperPreparationResult:
-        """Run download and text preparation under one lease."""
+    def prepare(self, pdf_url: str, arxiv_id: str, paper_id: UUID) -> PaperPreparationResult:
+
         started = time.monotonic()
         logger.info("paper_processing_started paper_id=%s", paper_id)
         try:
@@ -187,7 +182,6 @@ class PaperPreparationService:
             logger.exception("paper_processing_failed paper_id=%s", paper_id)
             return PaperPreparationResult(error=f"Failed to prepare paper {arxiv_id}")
 
-    # Standalone stages retain their API, but cannot bypass a lease.
     def download(self, pdf_url: str, arxiv_id: str, paper_id: UUID) -> PaperPreparationResult:
         try:
             with self.lock_manager.acquire(paper_id) as active_lease:
@@ -202,13 +196,7 @@ class PaperPreparationService:
         except (PaperProcessingLockError, PaperProcessingLeaseLostError) as error:
             return PaperPreparationResult(error=str(error))
 
-    def _download(
-        self,
-        pdf_url: str,
-        arxiv_id: str,
-        paper_id: UUID,
-        active_lease: ActivePaperProcessingLease,
-    ) -> PaperPreparationResult:
+    def _download(self, pdf_url: str, arxiv_id: str, paper_id: UUID, active_lease: ActivePaperProcessingLease) -> PaperPreparationResult:
         try:
             self._update_status(arxiv_id, "downloading", active_lease)
             artifact = get_paper_artifact(paper_id)

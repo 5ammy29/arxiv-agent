@@ -51,6 +51,8 @@ def get_session(session_id: UUID, user_id: UUID) -> dict | None:
 
 
 def list_sessions(user_id: UUID, limit: int = 20, offset: int = 0) -> list[dict]:
+    # limit specifies the maximum number of rows returned
+    # offset specifies the number of reows skipped before retrieval
     with get_connection() as connection:
         rows = connection.execute(
             """
@@ -78,4 +80,3 @@ def list_sessions(user_id: UUID, limit: int = 20, offset: int = 0) -> list[dict]
         sessions.append(session)
 
     return sessions
-

@@ -93,7 +93,7 @@ def build_workflow(
     )
     graph.add_node(
         "search_arxiv",
-        partial(search_arxiv, arxiv_client=arxiv_client),
+        partial(search_arxiv, arxiv_client=arxiv_client),     # pre-fill arxiv_client so LangGraph only needs to pass state at runtime
     )
     graph.add_node(
         "search_paper",
@@ -127,14 +127,14 @@ def build_workflow(
 
     graph.add_edge(START, "process_query")
     graph.add_conditional_edges(
-        "process_query",
-        route_after_query,
+        "process_query",     # name of the node after which routing happens
+        route_after_query,     # function that decides the next route
         {
             "search_arxiv": "search_arxiv",
             "search_paper": "search_paper",
             "retrieve_chunks": "retrieve_chunks",
             "error": "error",
-        },
+        },     # mapping: returned string -> next node name
     )
     graph.add_conditional_edges(
         "search_arxiv",

@@ -47,27 +47,24 @@ def process_query(state: AgentState, query_processor: QueryProcessor):
     return {"processed_query": processed_query}
 
 
-def route_after_query(state: AgentState):
+def route_after_query(state: AgentState):     # returns a string, and LangGraph uses that string to determine which node to execute next
     if not state.get("processed_query"):
         return "error"
 
-    if state.get("paper"):
+    if state.get("paper"):     # if the user has provided a paper identifier
         return "search_paper"
 
-    # A resumed thread has its current paper and serializable chunks restored
-    # from the checkpoint.  Continue against the session rather than silently
-    # initiating a new single-paper/topic search.
-    if state.get("session_id") and state.get("paper_id") and state.get("chunks"):
+    if state.get("session_id") and state.get("paper_id") and state.get("chunks"):     # checks whether your LangGraph workflow already has a paper loaded and processed in an existing research session
         return "retrieve_chunks"
 
-    return "search_arxiv"
+    return "search_arxiv"     # default route when the user asks about a general research topic
 
 
 def search_arxiv(state: AgentState, arxiv_client: ArxivClient):
     try:
         papers = arxiv_client.search_by_topic(state["processed_query"])
     except ArxivError:
-        logger.exception("arXiv search failed.")
+        logger.exception("arXiv search failed.")     # log the error message and full exception traceback to help debug the failure
         return {"papers": [], "error": "Failed to search arXiv"}
     except Exception:
         logger.exception("Unexpected arXiv search failure.")
@@ -79,7 +76,8 @@ def search_arxiv(state: AgentState, arxiv_client: ArxivClient):
     return {"papers": papers}
 
 
-def select_paper(state: AgentState):
+def select_paper(state: AgentState):     # single-paper selection
+    # select the single most relevant paper using unique keyword overlap between the query and each paper's title and abstract
     papers = state["papers"]
 
     if not papers:
@@ -103,10 +101,7 @@ def select_paper(state: AgentState):
     return {"selected_paper": best_paper}
 
 
-def prepare_paper(
-    state: AgentState,
-    preparation_service: PaperPreparationService,
-):
+def prepare_paper(state: AgentState, preparation_service: PaperPreparationService):
     paper = state["selected_paper"]
 
     try:
