@@ -1,16 +1,15 @@
 from functools import partial
+
 from langgraph.graph import END, START, StateGraph
 from project.graph.nodes import (
     build_answer,
-    download_pdf,
     generate_answer,
     handle_error,
-    parse_and_chunk,
+    prepare_paper,
     process_query,
     retrieve_chunks,
     route_after_answer,
     route_after_chunking,
-    route_after_download,
     route_after_query,
     route_after_retrieval,
     route_after_search,
@@ -18,16 +17,20 @@ from project.graph.nodes import (
     search_paper,
     select_paper,
 )
+from project.application.retrieval.vector_index_cache import VectorIndexCache
+from project.application.papers.prepare_paper import PaperPreparationService
+from project.application.papers.processing_lock import PaperProcessingLockManager
 from project.graph.state import AgentState
 from project.nodes.answer import AnswerBuilder
 from project.nodes.arxiv import ArxivClient
-from project.nodes.chunker import TextChunker
 from project.nodes.llm import OllamaLLM
-from project.nodes.pdf import PDFProcessor
 from project.nodes.query import QueryProcessor
 from project.nodes.reranker import Reranker
 from project.nodes.retriever import Retriever
 from project.nodes.vector_store import VectorStore
+from project.processing.chunker import TextChunker
+from project.processing.pdf import PDFProcessor
+
 
 def build_workflow(
     arxiv_client=None,
@@ -36,9 +39,13 @@ def build_workflow(
     llm=None,
     query_processor=None,
     vector_store=None,
+    vector_index_cache=None,
     reranker=None,
     retriever=None,
     answer_builder=None,
+    checkpointer=None,
+    candidates_per_paper: int = 5,
+    final_top_k: int = 5,
 ):
     if arxiv_client is None:
         arxiv_client = ArxivClient()
@@ -49,14 +56,25 @@ def build_workflow(
     if chunker is None:
         chunker = TextChunker()
 
+    if vector_store is None:
+        vector_store = VectorStore()
+
+    lock_manager = PaperProcessingLockManager()
+
+    if vector_index_cache is None:
+        vector_index_cache = VectorIndexCache(lock_manager=lock_manager)
+
+    preparation_service = PaperPreparationService(
+        pdf_processor=pdf_processor,
+        chunker=chunker,
+        lock_manager=lock_manager,
+    )
+
     if llm is None:
         llm = OllamaLLM()
 
     if query_processor is None:
         query_processor = QueryProcessor(llm=llm)
-
-    if vector_store is None:
-        vector_store = VectorStore()
 
     if reranker is None:
         reranker = Reranker()
@@ -75,7 +93,7 @@ def build_workflow(
     )
     graph.add_node(
         "search_arxiv",
-        partial(search_arxiv, arxiv_client=arxiv_client),
+        partial(search_arxiv, arxiv_client=arxiv_client),     # pre-fill arxiv_client so LangGraph only needs to pass state at runtime
     )
     graph.add_node(
         "search_paper",
@@ -83,16 +101,8 @@ def build_workflow(
     )
     graph.add_node("select_paper", select_paper)
     graph.add_node(
-        "download_pdf",
-        partial(download_pdf, pdf_processor=pdf_processor),
-    )
-    graph.add_node(
-        "parse_and_chunk",
-        partial(
-            parse_and_chunk,
-            pdf_processor=pdf_processor,
-            chunker=chunker,
-        ),
+        "prepare_paper",
+        partial(prepare_paper, preparation_service=preparation_service),
     )
     graph.add_node(
         "retrieve_chunks",
@@ -100,6 +110,9 @@ def build_workflow(
             retrieve_chunks,
             vector_store=vector_store,
             retriever=retriever,
+            vector_index_cache=vector_index_cache,
+            candidates_per_paper=candidates_per_paper,
+            final_top_k=final_top_k,
         ),
     )
     graph.add_node(
@@ -113,17 +126,16 @@ def build_workflow(
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "process_query")
-
     graph.add_conditional_edges(
-        "process_query",
-        route_after_query,
+        "process_query",     # name of the node after which routing happens
+        route_after_query,     # function that decides the next route
         {
             "search_arxiv": "search_arxiv",
             "search_paper": "search_paper",
+            "retrieve_chunks": "retrieve_chunks",
             "error": "error",
-        },
+        },     # mapping: returned string -> next node name
     )
-
     graph.add_conditional_edges(
         "search_arxiv",
         route_after_search,
@@ -132,7 +144,6 @@ def build_workflow(
             "error": "error",
         },
     )
-
     graph.add_conditional_edges(
         "search_paper",
         route_after_search,
@@ -141,27 +152,15 @@ def build_workflow(
             "error": "error",
         },
     )
-
-    graph.add_edge("select_paper", "download_pdf")
-
+    graph.add_edge("select_paper", "prepare_paper")
     graph.add_conditional_edges(
-        "download_pdf",
-        route_after_download,
-        {
-            "parse_and_chunk": "parse_and_chunk",
-            "error": "error",
-        },
-    )
-
-    graph.add_conditional_edges(
-        "parse_and_chunk",
+        "prepare_paper",
         route_after_chunking,
         {
             "retrieve_chunks": "retrieve_chunks",
             "error": "error",
         },
     )
-
     graph.add_conditional_edges(
         "retrieve_chunks",
         route_after_retrieval,
@@ -170,7 +169,6 @@ def build_workflow(
             "error": "error",
         },
     )
-
     graph.add_conditional_edges(
         "generate_answer",
         route_after_answer,
@@ -179,8 +177,7 @@ def build_workflow(
             "error": "error",
         },
     )
-
     graph.add_edge("build_answer", END)
     graph.add_edge("error", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

@@ -1,10 +1,13 @@
+from pathlib import Path
+from unittest.mock import MagicMock
+
 import pymupdf
 import pytest
 import requests
-from pathlib import Path
-from unittest.mock import MagicMock
-import project.nodes.pdf as pdf_module
-from project.nodes.pdf import PDFDownloadError, PDFPage, PDFProcessor
+
+import project.processing.pdf as pdf_module
+from project.processing.pdf import PDFDownloadError, PDFPage, PDFProcessor
+
 
 def create_test_pdf(path: Path):
     document = pymupdf.open()
@@ -18,6 +21,7 @@ def create_test_pdf(path: Path):
     document.save(path)
     document.close()
 
+
 def test_pdf_processor_creates_output_directory(tmp_path):
     output_dir = tmp_path / "papers"
 
@@ -26,11 +30,12 @@ def test_pdf_processor_creates_output_directory(tmp_path):
     assert output_dir.exists()
     assert output_dir.is_dir()
 
+
 def test_download_pdf(tmp_path, monkeypatch):
     processor = PDFProcessor(output_dir=str(tmp_path))
 
     response = MagicMock()
-    response.content = b"fake pdf content"
+    response.content = b"%PDF-1.7\nfake pdf content"
 
     mock_get = MagicMock(return_value=response)
     monkeypatch.setattr(pdf_module.requests, "get", mock_get)
@@ -49,7 +54,21 @@ def test_download_pdf(tmp_path, monkeypatch):
 
     assert pdf_path == tmp_path / "2401.12345.pdf"
     assert pdf_path.exists()
-    assert pdf_path.read_bytes() == b"fake pdf content"
+    assert pdf_path.read_bytes() == b"%PDF-1.7\nfake pdf content"
+
+
+@pytest.mark.parametrize("content", [b"", b"not a PDF"])
+def test_download_pdf_rejects_invalid_content(tmp_path, monkeypatch, content):
+    processor = PDFProcessor(output_dir=str(tmp_path))
+    response = MagicMock()
+    response.content = content
+    monkeypatch.setattr(pdf_module.requests, "get", MagicMock(return_value=response))
+
+    with pytest.raises(PDFDownloadError, match="not a valid PDF"):
+        processor.download_pdf("https://arxiv.org/pdf/2401.12345", "2401.12345")
+
+    assert not (tmp_path / "2401.12345.pdf").exists()
+
 
 def test_download_pdf_raises_download_error(tmp_path, monkeypatch):
     processor = PDFProcessor(output_dir=str(tmp_path))
@@ -68,6 +87,7 @@ def test_download_pdf_raises_download_error(tmp_path, monkeypatch):
             "2401.12345",
         )
 
+
 def test_parse_pdf(tmp_path):
     pdf_path = tmp_path / "test.pdf"
 
@@ -83,6 +103,7 @@ def test_parse_pdf(tmp_path):
     assert pages[0].text.strip() == "This is the first page."
     assert pages[1].page == 2
     assert pages[1].text.strip() == "This is the second page."
+
 
 def test_parse_pdf_preserves_page_numbers(tmp_path):
     pdf_path = tmp_path / "test.pdf"

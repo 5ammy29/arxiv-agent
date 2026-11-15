@@ -1,5 +1,6 @@
-from sentence_transformers import CrossEncoder
 from project.nodes.vector_store import SearchResult
+from sentence_transformers import CrossEncoder
+
 
 class Reranker:
     def __init__(
@@ -35,6 +36,9 @@ class Reranker:
                     chunk=result.chunk,
                     score=result.score,
                     rerank_score=float(score),
+                    paper_id=result.paper_id,
+                    arxiv_id=result.arxiv_id,
+                    paper_title=result.paper_title,
                 )
             )
 

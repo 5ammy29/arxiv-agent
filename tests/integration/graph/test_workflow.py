@@ -1,13 +1,35 @@
+from contextlib import contextmanager
 from datetime import datetime
-from project.nodes.arxiv import Paper
-from project.nodes.llm import LLMError
-from project.graph.state import AgentState
-from project.nodes.chunker import TextChunk
-from project.nodes.pdf import PDFParseError
-from project.graph.workflow import build_workflow
+from types import SimpleNamespace
+from uuid import uuid4
+from unittest.mock import patch
+
 from langgraph.graph import END, START, StateGraph
+
+from project.application.papers.prepare_paper import PaperPreparationService
 from project.graph.nodes import generate_answer, parse_and_chunk, process_query
+from project.graph.state import AgentState
+from project.graph.workflow import build_workflow
+from project.nodes.arxiv import Paper
+from project.processing.chunker import TextChunk
+from project.nodes.llm import LLMError
+from project.processing.pdf import PDFPage, PDFParseError
 from project.nodes.vector_store import SearchResult
+
+
+class FakeActiveLease:
+    def __init__(self, paper_id):
+        self.lease = SimpleNamespace(paper_id=paper_id)
+
+    def assert_active(self):
+        pass
+
+
+class FakeLockManager:
+    @contextmanager
+    def acquire(self, paper_id):
+        yield FakeActiveLease(paper_id)
+
 
 def test_workflow_routes_to_error_when_no_papers():
     def search_arxiv(state: AgentState):
@@ -16,7 +38,6 @@ def test_workflow_routes_to_error_when_no_papers():
     def route_after_search(state: AgentState):
         if state.get("papers"):
             return "select_paper"
-
         return "error"
 
     def select_paper(state: AgentState):
@@ -26,13 +47,11 @@ def test_workflow_routes_to_error_when_no_papers():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("search_arxiv", search_arxiv)
     graph.add_node("select_paper", select_paper)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "search_arxiv")
-
     graph.add_conditional_edges(
         "search_arxiv",
         route_after_search,
@@ -50,6 +69,7 @@ def test_workflow_routes_to_error_when_no_papers():
 
     assert result["answer"] == "No papers found for the query"
 
+
 def test_workflow_routes_to_select_paper_when_papers_are_found():
     def search_arxiv(state: AgentState):
         return {"papers": ["paper-1"]}
@@ -57,7 +77,6 @@ def test_workflow_routes_to_select_paper_when_papers_are_found():
     def route_after_search(state: AgentState):
         if state.get("papers"):
             return "select_paper"
-
         return "error"
 
     def select_paper(state: AgentState):
@@ -67,13 +86,11 @@ def test_workflow_routes_to_select_paper_when_papers_are_found():
         return {"answer": state.get("error", "No relevant papers were found.")}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("search_arxiv", search_arxiv)
     graph.add_node("select_paper", select_paper)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "search_arxiv")
-
     graph.add_conditional_edges(
         "search_arxiv",
         route_after_search,
@@ -91,6 +108,7 @@ def test_workflow_routes_to_select_paper_when_papers_are_found():
 
     assert result["selected_paper"] == "paper-1"
 
+
 def test_workflow_contains_all_nodes():
     workflow = build_workflow(
         arxiv_client=object(),
@@ -106,9 +124,9 @@ def test_workflow_contains_all_nodes():
     expected_nodes = {
         "process_query",
         "search_arxiv",
+        "search_paper",
         "select_paper",
-        "download_pdf",
-        "parse_and_chunk",
+        "prepare_paper",
         "retrieve_chunks",
         "generate_answer",
         "build_answer",
@@ -116,6 +134,7 @@ def test_workflow_contains_all_nodes():
     }
 
     assert expected_nodes.issubset(workflow.nodes.keys())
+
 
 def test_full_workflow_execution():
     class FakeQueryProcessor:
@@ -125,17 +144,16 @@ def test_full_workflow_execution():
     class FakeArxivClient:
         def search_by_topic(self, query):
             paper = Paper(
-                arxiv_id="1234.5678",
+                arxiv_id="1234.5678v1",
                 title="Test Paper",
                 authors=["Test Author"],
                 abstract="Test abstract",
                 published=datetime.now(),
                 updated=datetime.now(),
-                url="https://arxiv.org/abs/1234.5678",
-                pdf_url="https://arxiv.org/pdf/1234.5678",
+                url="https://arxiv.org/abs/1234.5678v1",
+                pdf_url="https://arxiv.org/pdf/1234.5678v1",
                 categories=["cs.AI"],
             )
-
             return [paper]
 
     class FakePDFProcessor:
@@ -143,18 +161,49 @@ def test_full_workflow_execution():
             return "paper.pdf"
 
         def parse_pdf(self, pdf_path):
-            return ["page-1"]
+            return [PDFPage(page=1, text="Test page content")]
 
     class FakeChunker:
+        configuration_fingerprint = "test-chunking-fingerprint"
+
         def chunk(self, pages):
-            return ["chunk-1"]
+            return [
+                TextChunk(
+                    chunk_id=0,
+                    page=1,
+                    text="Test page content",
+                )
+            ]
+
+    class FakeModel:
+        def get_sentence_embedding_dimension(self):
+            return 768
 
     class FakeVectorStore:
+        model_name = "BAAI/bge-base-en-v1.5"
+
+        def __init__(self):
+            self.model = FakeModel()
+            self.index_bytes = b"fake-index"
+
         def reset(self):
             pass
 
         def add_chunks(self, chunks):
             pass
+
+        def serialize_index(self):
+            return self.index_bytes
+
+        def load_index(self, index_bytes, chunks, chunk_ids):
+            pass
+
+        def search(self, query, top_k=5):
+            return [fake_result]
+
+    class FakeVectorIndexCache:
+        def get_or_build_index(self, paper_id, chunks, vector_store, **kwargs):
+            vector_store.add_chunks(chunks)
 
     fake_chunk = TextChunk(
         chunk_id=0,
@@ -168,39 +217,77 @@ def test_full_workflow_execution():
     )
 
     class FakeRetriever:
+        reranker = None
+
         def retrieve(self, query):
             return [fake_result]
 
     class FakeLLM:
-        def generate_answer(self, query, results):
+        def generate_answer(self, query, results, conversation_history=None):
             return "final answer"
 
-    workflow = build_workflow(
-        arxiv_client=FakeArxivClient(),
-        pdf_processor=FakePDFProcessor(),
-        chunker=FakeChunker(),
-        llm=FakeLLM(),
-        query_processor=FakeQueryProcessor(),
-        vector_store=FakeVectorStore(),
-        reranker=object(),
-        retriever=FakeRetriever(),
-    )
+    with patch(
+        "project.graph.workflow.PaperProcessingLockManager",
+        return_value=FakeLockManager(),
+    ):
+        workflow = build_workflow(
+            arxiv_client=FakeArxivClient(),
+            pdf_processor=FakePDFProcessor(),
+            chunker=FakeChunker(),
+            llm=FakeLLM(),
+            query_processor=FakeQueryProcessor(),
+            vector_store=FakeVectorStore(),
+            vector_index_cache=FakeVectorIndexCache(),
+            reranker=object(),
+            retriever=FakeRetriever(),
+        )
 
-    result = workflow.invoke({"query": "What did the paper find?"})
+    paper_id = uuid4()
+
+    with (
+        patch(
+            "project.graph.nodes.register_paper",
+            return_value={"id": paper_id},
+        ),
+        patch("project.application.papers.prepare_paper.update_paper_status"),
+        patch(
+            "project.application.papers.prepare_paper.upload_paper_pdf",
+            return_value="papers/1234.5678v1.pdf",
+        ),
+        patch(
+            "project.application.papers.prepare_paper.replace_paper_pdf",
+            return_value={
+                "old_pdf_storage_path": None,
+                "old_index_storage_path": None,
+            },
+        ),
+        patch("project.application.papers.prepare_paper.save_paper_content"),
+        patch(
+            "project.application.papers.prepare_paper.get_paper_artifact",
+            return_value=None,
+        ),
+        patch(
+            "project.application.papers.prepare_paper.get_paper_content",
+            return_value={"pages": [], "chunks": []},
+        ),
+    ):
+        result = workflow.invoke({"query": "What did the paper find?"})
 
     assert result["processed_query"] == "processed query"
-    assert result["papers"][0].arxiv_id == "1234.5678"
-    assert result["selected_paper"].arxiv_id == "1234.5678"
+    assert result["papers"][0].arxiv_id == "1234.5678v1"
+    assert result["selected_paper"].arxiv_id == "1234.5678v1"
     assert result["pdf_path"] == "paper.pdf"
-    assert result["chunks"] == ["chunk-1"]
-    assert result["results"] == [fake_result]
+    assert len(result["chunks"]) == 1
+    assert result["chunks"][0]["text"] == "Test page content"
+    assert result["results"][0]["chunk"]["text"] == "Test evidence"
     assert "## Answer" in result["answer"]
     assert "final answer" in result["answer"]
     assert "## Evidence" in result["answer"]
     assert "- Page 3" in result["answer"]
     assert "## Source" in result["answer"]
     assert "Test Paper" in result["answer"]
-    assert "arXiv: 1234.5678" in result["answer"]
+    assert "arXiv: 1234.5678v1" in result["answer"]
+
 
 def test_workflow_routes_to_error_when_no_chunks():
     def parse_and_chunk(state: AgentState):
@@ -212,7 +299,6 @@ def test_workflow_routes_to_error_when_no_chunks():
     def route_after_chunking(state: AgentState):
         if state.get("chunks"):
             return "retrieve_chunks"
-
         return "error"
 
     def retrieve_chunks(state: AgentState):
@@ -222,13 +308,11 @@ def test_workflow_routes_to_error_when_no_chunks():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("parse_and_chunk", parse_and_chunk)
     graph.add_node("retrieve_chunks", retrieve_chunks)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "parse_and_chunk")
-
     graph.add_conditional_edges(
         "parse_and_chunk",
         route_after_chunking,
@@ -246,6 +330,7 @@ def test_workflow_routes_to_error_when_no_chunks():
 
     assert result["answer"] == "No usable text was found in the paper"
 
+
 def test_workflow_routes_to_error_when_no_results():
     def retrieve_chunks(state: AgentState):
         return {
@@ -256,7 +341,6 @@ def test_workflow_routes_to_error_when_no_results():
     def route_after_retrieval(state: AgentState):
         if state.get("results"):
             return "generate_answer"
-
         return "error"
 
     def generate_answer(state: AgentState):
@@ -266,13 +350,11 @@ def test_workflow_routes_to_error_when_no_results():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("retrieve_chunks", retrieve_chunks)
     graph.add_node("generate_answer", generate_answer)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "retrieve_chunks")
-
     graph.add_conditional_edges(
         "retrieve_chunks",
         route_after_retrieval,
@@ -290,6 +372,7 @@ def test_workflow_routes_to_error_when_no_results():
 
     assert result["answer"] == "No relevant information was found in the paper"
 
+
 def test_workflow_routes_to_error_when_pdf_download_fails():
     def download_pdf(state: AgentState):
         return {"error": "Failed to download PDF for 1234.5678"}
@@ -297,7 +380,6 @@ def test_workflow_routes_to_error_when_pdf_download_fails():
     def route_after_download(state: AgentState):
         if state.get("pdf_path"):
             return "parse_and_chunk"
-
         return "error"
 
     def parse_and_chunk(state: AgentState):
@@ -307,13 +389,11 @@ def test_workflow_routes_to_error_when_pdf_download_fails():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("download_pdf", download_pdf)
     graph.add_node("parse_and_chunk", parse_and_chunk)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "download_pdf")
-
     graph.add_conditional_edges(
         "download_pdf",
         route_after_download,
@@ -331,6 +411,7 @@ def test_workflow_routes_to_error_when_pdf_download_fails():
 
     assert result["answer"] == "Failed to download PDF for 1234.5678"
 
+
 def test_workflow_routes_to_error_when_arxiv_search_fails():
     def search_arxiv(state: AgentState):
         return {
@@ -341,7 +422,6 @@ def test_workflow_routes_to_error_when_arxiv_search_fails():
     def route_after_search(state: AgentState):
         if state.get("papers"):
             return "select_paper"
-
         return "error"
 
     def select_paper(state: AgentState):
@@ -351,13 +431,11 @@ def test_workflow_routes_to_error_when_arxiv_search_fails():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("search_arxiv", search_arxiv)
     graph.add_node("select_paper", select_paper)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "search_arxiv")
-
     graph.add_conditional_edges(
         "search_arxiv",
         route_after_search,
@@ -375,6 +453,7 @@ def test_workflow_routes_to_error_when_arxiv_search_fails():
 
     assert result["answer"] == "Failed to search arXiv"
 
+
 def test_workflow_routes_to_error_when_query_processing_fails():
     def process_query(state: AgentState):
         return {"error": "Failed to process query"}
@@ -382,7 +461,6 @@ def test_workflow_routes_to_error_when_query_processing_fails():
     def route_after_query(state: AgentState):
         if state.get("processed_query"):
             return "search_arxiv"
-
         return "error"
 
     def search_arxiv(state: AgentState):
@@ -392,13 +470,11 @@ def test_workflow_routes_to_error_when_query_processing_fails():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("process_query", process_query)
     graph.add_node("search_arxiv", search_arxiv)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "process_query")
-
     graph.add_conditional_edges(
         "process_query",
         route_after_query,
@@ -416,6 +492,7 @@ def test_workflow_routes_to_error_when_query_processing_fails():
 
     assert result["answer"] == "Failed to process query"
 
+
 def test_workflow_routes_to_error_when_answer_generation_fails():
     def generate_answer(state: AgentState):
         return {"error": "Failed to generate answer"}
@@ -423,7 +500,6 @@ def test_workflow_routes_to_error_when_answer_generation_fails():
     def route_after_answer(state: AgentState):
         if state.get("answer"):
             return "build_answer"
-
         return "error"
 
     def build_answer(state: AgentState):
@@ -433,13 +509,11 @@ def test_workflow_routes_to_error_when_answer_generation_fails():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("generate_answer", generate_answer)
     graph.add_node("build_answer", build_answer)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "generate_answer")
-
     graph.add_conditional_edges(
         "generate_answer",
         route_after_answer,
@@ -457,6 +531,7 @@ def test_workflow_routes_to_error_when_answer_generation_fails():
 
     assert result["answer"] == "Failed to generate answer"
 
+
 def test_process_query_handles_llm_error():
     class FakeQueryProcessor:
         def process(self, query):
@@ -471,7 +546,7 @@ def test_process_query_handles_llm_error():
 
 def test_generate_answer_handles_llm_error():
     class FakeLLM:
-        def generate_answer(self, query, results):
+        def generate_answer(self, query, results, conversation_history=None):
             raise LLMError("LLM unavailable")
 
     state = {
@@ -483,27 +558,52 @@ def test_generate_answer_handles_llm_error():
 
     assert result["error"] == "Failed to generate answer"
 
+
 def test_parse_and_chunk_handles_pdf_parse_error():
     class FakePDFProcessor:
         def parse_pdf(self, pdf_path):
             raise PDFParseError("Invalid PDF")
 
     class FakeChunker:
+        configuration_fingerprint = "test-chunking-fingerprint"
+
         def chunk(self, pages):
             raise AssertionError("Chunker should not run")
 
     state = {
         "pdf_path": "invalid.pdf",
+        "selected_paper": Paper(
+            arxiv_id="1234.5678v1",
+            title="Test Paper",
+            authors=["Test Author"],
+            abstract="Test abstract",
+            published=datetime.now(),
+            updated=datetime.now(),
+            url="https://arxiv.org/abs/1234.5678v1",
+            pdf_url="https://arxiv.org/pdf/1234.5678v1",
+            categories=["cs.AI"],
+        ),
+        "paper_id": str(uuid4()),
     }
 
-    result = parse_and_chunk(
-        state,
-        FakePDFProcessor(),
-        FakeChunker(),
+    service = PaperPreparationService(
+        pdf_processor=FakePDFProcessor(),
+        chunker=FakeChunker(),
+        lock_manager=FakeLockManager(),
     )
+
+    with (
+        patch("project.application.papers.prepare_paper.update_paper_status"),
+        patch(
+            "project.application.papers.prepare_paper.get_paper_content",
+            return_value={"pages": [], "chunks": []},
+        ),
+    ):
+        result = parse_and_chunk(state, service)
 
     assert result["chunks"] == []
     assert result["error"] == "Failed to parse PDF"
+
 
 def test_workflow_routes_to_error_when_pdf_parse_fails():
     def parse_and_chunk(state: AgentState):
@@ -515,7 +615,6 @@ def test_workflow_routes_to_error_when_pdf_parse_fails():
     def route_after_chunking(state: AgentState):
         if state.get("chunks"):
             return "retrieve_chunks"
-
         return "error"
 
     def retrieve_chunks(state: AgentState):
@@ -525,13 +624,11 @@ def test_workflow_routes_to_error_when_pdf_parse_fails():
         return {"answer": state["error"]}
 
     graph = StateGraph(AgentState)
-
     graph.add_node("parse_and_chunk", parse_and_chunk)
     graph.add_node("retrieve_chunks", retrieve_chunks)
     graph.add_node("error", handle_error)
 
     graph.add_edge(START, "parse_and_chunk")
-
     graph.add_conditional_edges(
         "parse_and_chunk",
         route_after_chunking,
@@ -548,6 +645,7 @@ def test_workflow_routes_to_error_when_pdf_parse_fails():
     result = workflow.invoke({"query": "transformers"})
 
     assert result["answer"] == "Failed to parse PDF"
+
 
 def test_process_query_handles_invalid_query():
     class FakeQueryProcessor:
