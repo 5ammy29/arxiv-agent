@@ -91,3 +91,168 @@ def test_resumed_session_routes_directly_to_session_retrieval():
         "chunks": [{"chunk_id": 0, "page": 1, "text": "stored"}],
         "paper": None,
     }) == "retrieve_chunks"
+
+
+class RecordingCache(Cache):
+    def __init__(self):
+        self.calls = []
+
+    def get_or_build_index(
+        self,
+        paper_id,
+        chunks,
+        vector_store,
+        content_fingerprint=None,
+        chunking_fingerprint=None,
+    ):
+        self.calls.append({
+            "paper_id": str(paper_id),
+            "chunks": chunks,
+            "content_fingerprint": content_fingerprint,
+            "chunking_fingerprint": chunking_fingerprint,
+        })
+        super().get_or_build_index(paper_id, chunks, vector_store)
+
+
+def prepared_paper(paper_id, arxiv_id, title, text, page=1, status="success"):
+    return {
+        "paper_id": paper_id,
+        "arxiv_id": arxiv_id,
+        "title": title,
+        "chunks": [
+            {"chunk_id": 0, "page": page, "text": text}
+        ],
+        "content_fingerprint": f"content-{arxiv_id}",
+        "chunking_fingerprint": f"chunking-{arxiv_id}",
+        "status": status,
+    }
+
+
+def test_current_query_retrieval_uses_only_prepared_papers():
+    selected_id = str(uuid4())
+    historical_id = str(uuid4())
+
+    state = {
+        "session_id": str(uuid4()),
+        "processed_query": "compare methods",
+        "prepared_papers": [
+            prepared_paper(
+                selected_id, "selectedv1", "Selected", "selected content"
+            )
+        ],
+    }
+
+    store = Store({
+        selected_id: [
+            SearchResult(TextChunk(0, 1, "selected content"), .9)
+        ]
+    })
+    cache = RecordingCache()
+
+    with patch(
+        "project.graph.nodes.get_session_papers"
+    ) as get_session_papers:
+        output = retrieve_chunks(
+            state, store, Retriever(None), cache
+        )
+
+    get_session_papers.assert_not_called()
+
+    assert len(output["results"]) == 1
+    assert output["results"][0]["arxiv_id"] == "selectedv1"
+    assert [call["paper_id"] for call in cache.calls] == [selected_id]
+    assert historical_id not in [
+        call["paper_id"] for call in cache.calls
+    ]
+
+
+def test_multi_paper_retrieval_uses_each_prepared_papers_own_chunks():
+    first_id, second_id = [str(uuid4()) for _ in range(2)]
+
+    state = {
+        "processed_query": "compare methods",
+        "prepared_papers": [
+            prepared_paper(
+                first_id, "firstv1", "First", "first content", page=2
+            ),
+            prepared_paper(
+                second_id, "secondv1", "Second", "second content", page=5
+            ),
+        ],
+    }
+
+    store = Store({
+        first_id: [
+            SearchResult(TextChunk(0, 2, "first content"), .9)
+        ],
+        second_id: [
+            SearchResult(TextChunk(0, 5, "second content"), .8)
+        ],
+    })
+    cache = RecordingCache()
+
+    output = retrieve_chunks(
+        state, store, Retriever(None), cache
+    )
+
+    calls = {
+        call["paper_id"]: call
+        for call in cache.calls
+    }
+
+    assert set(calls) == {first_id, second_id}
+
+    assert calls[first_id]["chunks"][0].text == "first content"
+    assert calls[first_id]["chunks"][0].page == 2
+    assert calls[first_id]["content_fingerprint"] == "content-firstv1"
+    assert calls[first_id]["chunking_fingerprint"] == "chunking-firstv1"
+
+    assert calls[second_id]["chunks"][0].text == "second content"
+    assert calls[second_id]["chunks"][0].page == 5
+    assert calls[second_id]["content_fingerprint"] == "content-secondv1"
+    assert calls[second_id]["chunking_fingerprint"] == "chunking-secondv1"
+
+    assert {item["arxiv_id"] for item in output["results"]} == {
+        "firstv1", "secondv1"
+    }
+
+
+def test_retrieval_skips_failed_prepared_papers():
+    successful_id, failed_id = [str(uuid4()) for _ in range(2)]
+
+    state = {
+        "processed_query": "compare methods",
+        "prepared_papers": [
+            prepared_paper(
+                successful_id,
+                "successv1",
+                "Successful",
+                "available content",
+            ),
+            prepared_paper(
+                failed_id,
+                "failedv1",
+                "Failed",
+                "",
+                status="failed",
+            ),
+        ],
+    }
+
+    store = Store({
+        successful_id: [
+            SearchResult(TextChunk(0, 1, "available content"), .9)
+        ]
+    })
+    cache = RecordingCache()
+
+    output = retrieve_chunks(
+        state, store, Retriever(None), cache
+    )
+
+    assert len(output["results"]) == 1
+    assert output["results"][0]["arxiv_id"] == "successv1"
+    assert [call["paper_id"] for call in cache.calls] == [successful_id]
+    assert failed_id not in [
+        call["paper_id"] for call in cache.calls
+    ]

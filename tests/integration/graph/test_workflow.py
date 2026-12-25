@@ -126,7 +126,7 @@ def test_workflow_contains_all_nodes():
         "search_arxiv",
         "search_paper",
         "select_paper",
-        "prepare_paper",
+        "prepare_papers",
         "retrieve_chunks",
         "generate_answer",
         "build_answer",

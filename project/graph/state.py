@@ -13,9 +13,9 @@ class AgentState(MessagesState, total=False):
     processed_query: str
     papers: list[Paper]
     selected_paper: Paper
+    selected_papers: list[Paper]
+    prepared_papers: list[dict]
     pdf_path: str
-    # Keep checkpointed graph state made of built-in types.  TextChunk and
-    # SearchResult are transient retrieval-domain objects reconstructed by nodes.
     chunks: list[dict]
     content_fingerprint: str
     chunking_fingerprint: str

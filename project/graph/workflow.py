@@ -5,7 +5,7 @@ from project.graph.nodes import (
     build_answer,
     generate_answer,
     handle_error,
-    prepare_paper,
+    prepare_papers,
     process_query,
     retrieve_chunks,
     route_after_answer,
@@ -46,7 +46,11 @@ def build_workflow(
     checkpointer=None,
     candidates_per_paper: int = 5,
     final_top_k: int = 5,
+    papers_per_query: int = 3,
 ):
+    if papers_per_query < 1:
+        raise ValueError("papers_per_query must be at least 1")
+
     if arxiv_client is None:
         arxiv_client = ArxivClient()
 
@@ -99,10 +103,13 @@ def build_workflow(
         "search_paper",
         partial(search_paper, arxiv_client=arxiv_client),
     )
-    graph.add_node("select_paper", select_paper)
     graph.add_node(
-        "prepare_paper",
-        partial(prepare_paper, preparation_service=preparation_service),
+        "select_paper",
+        partial(select_paper, top_n=papers_per_query),
+    )
+    graph.add_node(
+        "prepare_papers",
+        partial(prepare_papers, preparation_service=preparation_service),
     )
     graph.add_node(
         "retrieve_chunks",
@@ -152,9 +159,9 @@ def build_workflow(
             "error": "error",
         },
     )
-    graph.add_edge("select_paper", "prepare_paper")
+    graph.add_edge("select_paper", "prepare_papers")
     graph.add_conditional_edges(
-        "prepare_paper",
+        "prepare_papers",
         route_after_chunking,
         {
             "retrieve_chunks": "retrieve_chunks",
